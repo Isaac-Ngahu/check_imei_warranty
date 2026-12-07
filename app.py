@@ -331,9 +331,19 @@ def init_db():
     errors INTEGER DEFAULT 0,
     worker_failures INTEGER DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    completed_at DATETIME
+    completed_at DATETIME,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
     """)
+
+    # Migrate databases created before the updated_at heartbeat existed.
+    columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(jobs)")
+    }
+    if "updated_at" not in columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN updated_at DATETIME")
+
     conn.commit()
     conn.close()
 
@@ -368,13 +378,15 @@ def update_job_status(job_id, status):
         conn.execute("""
             UPDATE jobs
                 SET status = ?,
-                completed_at = CURRENT_TIMESTAMP
+                completed_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
         """, (status, job_id))
     else:
         conn.execute("""
             UPDATE jobs
-                SET status = ?
+                SET status = ?,
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
         """, (status, job_id))
 
@@ -396,7 +408,8 @@ def update_job_progress(
         UPDATE jobs
         SET completed = ?,
             under_warranty = ?,
-            errors = ?
+            errors = ?,
+            updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
     """, (
         completed,
@@ -407,6 +420,65 @@ def update_job_progress(
 
     conn.commit()
     conn.close()
+
+STOP_REQUEST_STATUSES = ("stopping", "stopped")
+STOP_POLL_SECONDS = 2
+
+
+class DbStopEvent(threading.Event):
+    """
+    A stop event that is also set by a stop request stored in SQLite.
+
+    The stop endpoint may run in a different process from the job (after a
+    gunicorn worker respawn, or with several workers), so it cannot reach
+    this process's memory. It writes status='stopping' to the database
+    instead, and the job's workers notice it here within a few seconds.
+    """
+
+    def __init__(self, job_id):
+        super().__init__()
+        self.job_id = job_id
+        self._last_poll = 0.0
+
+    def _poll_db(self):
+        now = time.monotonic()
+        if now - self._last_poll < STOP_POLL_SECONDS:
+            return
+        self._last_poll = now
+
+        try:
+            conn = get_db()
+            try:
+                row = conn.execute(
+                    "SELECT status FROM jobs WHERE id = ?",
+                    (self.job_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return
+
+        if row and row["status"].lower() in STOP_REQUEST_STATUSES:
+            print(f"[JOB {self.job_id}] Stop request found in database")
+            super().set()
+
+    def is_set(self):
+        if not super().is_set():
+            self._poll_db()
+        return super().is_set()
+
+    def wait(self, timeout=None):
+        # Wake up regularly to check the database for a stop request.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            remaining = STOP_POLL_SECONDS
+            if deadline is not None:
+                remaining = min(remaining, deadline - time.monotonic())
+                if remaining <= 0:
+                    break
+            super().wait(remaining)
+        return self.is_set()
+
 
 def find_active_job():
     conn = get_db()
@@ -1045,7 +1117,8 @@ def run_job(job_id, imeis):
         # Do not replace jobs[job_id]; preserve its counters.
         jobs[job_id]["status"] = "running"
         jobs[job_id]["workers"] = len(chunks)
-        update_job_status(job_id, "running")
+        if not stop_event.is_set():
+            update_job_status(job_id, "running")
 
     futures = [
         executor.submit(process_chunk, job_id, chunk)
@@ -1083,6 +1156,15 @@ def run_job_serialized(job_id, imeis):
 
 def recover_interrupted_jobs():
     conn = get_db()
+
+    # A stop was requested but the process running the job is gone.
+    conn.execute("""
+        UPDATE jobs
+        SET status = 'stopped',
+            completed_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE status = 'stopping'
+    """)
 
     conn.execute("""
         UPDATE jobs
@@ -1183,7 +1265,7 @@ def start_warranty_check():
             "messages": [],
         }
 
-        job_stop_events[job_id] = threading.Event()
+        job_stop_events[job_id] = DbStopEvent(job_id)
 
         create_job_record(job_id, len(imeis))
 
@@ -1259,6 +1341,11 @@ def start_warranty_check():
 #             "status": "stopping"
 #         }), 202
 
+# A running job writes progress after every IMEI. With no update for this
+# long, no live process is working on it.
+ORPHANED_JOB_MINUTES = 10
+
+
 @app.route(
     "/api/warranty-check/<job_id>/stop",
     methods=["POST"]
@@ -1269,23 +1356,29 @@ def stop_warranty_job(job_id):
 
         conn = get_db()
 
-        row = conn.execute(
-            """
-            SELECT status
-            FROM jobs
-            WHERE id = ?
-            """,
-            (job_id,)
-        ).fetchone()
-
-        conn.close()
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    status,
+                    COALESCE(updated_at, created_at)
+                        < datetime('now', ?) AS is_stale
+                FROM jobs
+                WHERE id = ?
+                """,
+                (f"-{ORPHANED_JOB_MINUTES} minutes", job_id)
+            ).fetchone()
+        finally:
+            conn.close()
 
         if row is None:
             return jsonify({
                 "error": "Job not found."
             }), 404
 
-        if row["status"] not in ("queued", "running"):
+        status = row["status"].lower()
+
+        if status not in ("queued", "running", "stopping"):
             return jsonify({
                 "message": "Job is no longer running.",
                 "status": row["status"]
@@ -1293,16 +1386,29 @@ def stop_warranty_job(job_id):
 
         stop_event = job_stop_events.get(job_id)
 
-        if stop_event is None:
+        if stop_event is None and row["is_stale"]:
+            # The job is not in this process and has made no progress
+            # recently, so nothing is running it: close it out directly
+            # instead of waiting for workers that no longer exist.
+            update_job_status(job_id, "stopped")
+
             return jsonify({
-                "error": "Job is not registered in this process."
-            }), 409
+                "message": (
+                    "No worker was processing this job, so it was "
+                    "marked as stopped. Results saved so far are kept."
+                ),
+                "job_id": job_id,
+                "status": "stopped"
+            }), 200
 
-        # Request graceful shutdown.
-        stop_event.set()
+        # Record the request in the database. The process running the
+        # job sees it there even if it is not this process.
+        if status != "stopping":
+            update_job_status(job_id, "stopping")
 
-        # Do not terminate browser sessions here.
-        update_job_status(job_id, "stopping")
+        # Fast path when the job runs in this process.
+        if stop_event is not None:
+            stop_event.set()
 
         if job_id in jobs:
             jobs[job_id]["status"] = "stopping"
@@ -2438,10 +2544,23 @@ def get_active_imeis():
     with jobs_lock:
         job_id = requested_job_id or latest_job_id
 
-        if not job_id or job_id not in jobs:
-            return jsonify({
-                "error": "No valid warranty batch found."
-            }), 404
+    # Look the job up in SQLite, not the in-memory `jobs` dict: that dict
+    # is empty in any process that did not start the job (after a restart,
+    # a gunicorn worker respawn, or a request served by another worker).
+    job_exists = False
+    if job_id:
+        conn = get_db()
+        try:
+            job_exists = conn.execute(
+                "SELECT 1 FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone() is not None
+        finally:
+            conn.close()
+
+    if not job_exists:
+        return jsonify({
+            "error": "No valid warranty batch found."
+        }), 404
 
     active_csv, _ = get_batch_paths(job_id)
 
