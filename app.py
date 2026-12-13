@@ -520,6 +520,10 @@ def get_document_status(driver):
     latest_status = None
 
     for entry in driver.get_log("performance"):
+        # Skip the many unrelated events without parsing their JSON.
+        if "Network.responseReceived" not in entry["message"]:
+            continue
+
         try:
             message = json.loads(entry["message"])["message"]
 
@@ -1128,6 +1132,10 @@ def run_job(job_id, imeis):
     for future in as_completed(futures):
         future.result()
 
+    with csv_lock:
+        for path in get_batch_paths(job_id):
+            csv_imeis_cache.pop(path, None)
+
     with jobs_lock:
         job = jobs[job_id]
 
@@ -1513,17 +1521,6 @@ def stop_warranty_job(job_id):
 def get_warranty_job(job_id):
     conn = get_db()
 
-    print("DB_FILE:", DB_FILE)
-    print("DB exists:", os.path.exists(DB_FILE))
-
-    tables = conn.execute("""
-        SELECT name
-        FROM sqlite_master
-        WHERE type = 'table'
-    """).fetchall()
-
-    print("Tables:", [row["name"] for row in tables])
-
     job = conn.execute("""
     SELECT *
     FROM jobs
@@ -1544,8 +1541,6 @@ def get_warranty_job(job_id):
     ) if result["total"] else 0
 
     active_csv, results_csv = get_batch_paths(job_id)
-
-    print("job status",result["status"])
 
     if result["status"].lower() in ['queued',"running"]:
         return jsonify({
@@ -1728,6 +1723,22 @@ def read_csv_column(filepath):
 #             writer = csv.writer(file)
 #             writer.writerow([imei, processed_at])
 
+# IMEIs already written to each CSV, so saving a result does not re-read the
+# whole file. Guarded by csv_lock; run_job drops a batch's entries when done.
+csv_imeis_cache = {}
+
+
+def get_recorded_imeis(filepath):
+    """Return the cached set of IMEIs in a CSV, loading it on first use."""
+    recorded = csv_imeis_cache.get(filepath)
+
+    if recorded is None:
+        recorded = read_csv_column(filepath)
+        csv_imeis_cache[filepath] = recorded
+
+    return recorded
+
+
 def record_result(imei, status, processed_at, job_id=None):
     """Save results to a batch-specific CSV, or global CSV if no batch."""
 
@@ -1736,21 +1747,24 @@ def record_result(imei, status, processed_at, job_id=None):
     else:
         active_csv, results_csv = ACTIVE_CSV, RESULTS_CSV
 
-    existing_results = read_csv_column(results_csv)
+    existing_results = get_recorded_imeis(results_csv)
 
     if imei not in existing_results:
         with open(
             results_csv, "a", newline="", encoding="utf-8-sig"
         ) as file:
             csv.writer(file).writerow([imei, status, processed_at])
+        existing_results.add(imei)
 
-    existing_active = read_csv_column(active_csv)
+    if status == "Under warranty":
+        existing_active = get_recorded_imeis(active_csv)
 
-    if status == "Under warranty" and imei not in existing_active:
-        with open(
-            active_csv, "a", newline="", encoding="utf-8-sig"
-        ) as file:
-            csv.writer(file).writerow([imei, processed_at])
+        if imei not in existing_active:
+            with open(
+                active_csv, "a", newline="", encoding="utf-8-sig"
+            ) as file:
+                csv.writer(file).writerow([imei, processed_at])
+            existing_active.add(imei)
 
 
 
@@ -1771,6 +1785,12 @@ def create_browser():
     options.set_capability(
         "goog:loggingPrefs",
         {"performance": "ALL"}
+    )
+
+    # Only network events are used (see get_document_status).
+    options.add_experimental_option(
+        "perfLoggingPrefs",
+        {"enableNetwork": True, "enablePage": False}
     )
 
     driver = webdriver.Chrome(options=options)
@@ -2064,14 +2084,6 @@ def check_imei(driver, imei):
             search_button.click()
 
             print("[SEARCH CLICKED]")
-            print("[URL AFTER CLICK]", driver.current_url)
-
-            print(
-                "[PAGE TEXT AFTER CLICK]",
-                driver.find_element(
-                    By.TAG_NAME, "body"
-                ).text[:1500]
-            )
 
             # Wait for a recognizable result.
             try:
@@ -2572,22 +2584,23 @@ def get_active_imeis():
     with csv_lock:
         active_imeis = read_csv_column(active_csv)
 
-        workbook = Workbook()
-        worksheet = workbook.active
-        worksheet.title = "Active IMEIs"
-        worksheet.append(["IMEIS"])
+    # Build the workbook outside the lock so workers can keep saving.
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Active IMEIs"
+    worksheet.append(["IMEIS"])
 
-        for imei in sorted(active_imeis):
-            worksheet.append([str(imei)])
-            worksheet.cell(
-                row=worksheet.max_row,
-                column=1
-            ).number_format = "@"
+    for row_number, imei in enumerate(sorted(active_imeis), start=2):
+        worksheet.cell(
+            row=row_number,
+            column=1,
+            value=str(imei)
+        ).number_format = "@"
 
-        output = BytesIO()
-        workbook.save(output)
-        workbook.close()
-        output.seek(0)
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+    output.seek(0)
 
     filename = f"active_imeis_{job_id}.xlsx"
 
