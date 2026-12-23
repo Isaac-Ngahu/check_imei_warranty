@@ -18,6 +18,34 @@ let currentJobId = localStorage.getItem(STORAGE_KEY);
 let pollHandle = null;
 let stopRequested = false;
 
+const ACTIVE_JOB_STATUSES = ["queued", "running", "stopping"];
+
+// Turn the start button red while any job is active on the server,
+// including jobs submitted from another browser.
+function setJobRunningIndicator(isRunning) {
+    submitBtn.classList.toggle("job-running", isRunning);
+    submitBtn.title = isRunning
+        ? "A warranty check is already running."
+        : "";
+}
+
+async function refreshActiveJobIndicator() {
+    try {
+        const response = await fetch(
+            `${API_BASE}/api/warranty-check/active`,
+            { cache: "no-store" }
+        );
+
+        if (!response.ok) return;
+
+        const data = await response.json();
+        setJobRunningIndicator(Boolean(data.active));
+    } catch (error) {
+        // Keep the current colour if the server cannot be reached.
+        console.error("Failed to check for running jobs:", error);
+    }
+}
+
 function setMessage(elementId, message, type = "info") {
     const element = document.getElementById(elementId);
     element.textContent = message;
@@ -398,6 +426,13 @@ function renderJobStatus(job) {
 
     const isStopping = status === "stopping";
 
+    // Update straight away for this job; the server check covers the rest.
+    if (ACTIVE_JOB_STATUSES.includes(status)) {
+        setJobRunningIndicator(true);
+    } else {
+        refreshActiveJobIndicator();
+    }
+
     document.getElementById("jobStatus").textContent =
         isStopping ? "Stopping..." : status.replaceAll("_", " ");
 
@@ -648,6 +683,9 @@ dropZone.addEventListener("drop", event => {
 
 renderJobId();
 updateImeiCount();
+
+refreshActiveJobIndicator();
+setInterval(refreshActiveJobIndicator, 5000);
 
 if (currentJobId) {
     refreshJobStatus();

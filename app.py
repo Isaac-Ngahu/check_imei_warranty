@@ -1211,6 +1211,29 @@ def list_jobs():
         for row in rows
     ])
 
+@app.route("/api/warranty-check/active", methods=["GET"])
+def get_active_job():
+    """Report whether any job is queued, running or stopping."""
+    conn = get_db()
+
+    try:
+        row = conn.execute("""
+            SELECT id, status
+            FROM jobs
+            WHERE LOWER(status) IN ('queued', 'running', 'stopping')
+            ORDER BY created_at DESC
+            LIMIT 1
+        """).fetchone()
+    finally:
+        conn.close()
+
+    return jsonify({
+        "active": row is not None,
+        "job_id": row["id"] if row else None,
+        "status": row["status"] if row else None,
+    })
+
+
 @app.route("/api/warranty-check", methods=["POST"])
 def start_warranty_check():
     """Submit a batch of IMEIs for background processing."""
