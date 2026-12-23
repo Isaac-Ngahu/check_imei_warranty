@@ -45,6 +45,16 @@ WAIT_TIMEOUT = 10
 # Longest a page may take to load before the attempt times out and is
 # retried (Selenium's default is 300 seconds).
 PAGE_LOAD_TIMEOUT = 30
+
+# Messages Carlcare shows on the search page instead of opening the result
+# page: a pop-up that disappears after about 3 seconds (.toastAl1), or a red
+# line under the IMEI box (.exp_check_error).
+SITE_MESSAGE_SELECTOR = ".toastAl1, .exp_check_error div"
+
+# Carlcare's answer when the phone belongs to a different country from the
+# site being searched. It is final, so it is saved instead of retried.
+OTHER_COUNTRY_MESSAGE = "shipped from other countries"
+OTHER_COUNTRY_STATUS = "Shipped from another country"
 MIN_RESULT_WAIT = 2
 MAX_RETRIES = 3
 
@@ -2148,6 +2158,23 @@ def create_browser():
 
 
 
+def read_site_message(browser):
+    """Return Carlcare's pop-up or error text on the search page, if any."""
+    try:
+        texts = [
+            element.text.strip()
+            for element in browser.find_elements(
+                By.CSS_SELECTOR, SITE_MESSAGE_SELECTOR
+            )
+        ]
+    except WebDriverException:
+        # The pop-up can vanish between finding and reading it.
+        return None
+
+    message = " ".join(text for text in texts if text)
+    return message or None
+
+
 def check_imei(driver, imei):
     """Check an IMEI, retry timeouts and capture evidence for unknown results."""
 
@@ -2310,21 +2337,48 @@ def check_imei(driver, imei):
 
             print("[SEARCH CLICKED]")
 
-            # Wait for a recognizable result.
+            # Wait for the result page, or a message from Carlcare
+            # explaining why it will not open.
+            def result_page_or_site_message(browser):
+                if RESULT_URL in browser.current_url:
+                    return ("result", None)
+
+                message = read_site_message(browser)
+                if message:
+                    return ("message", message)
+
+                return False
+
             try:
-                WebDriverWait(
+                outcome, site_message = WebDriverWait(
                     driver,
                     WAIT_TIMEOUT,
                     poll_frequency=0.5
-                ).until(
-                    lambda browser: RESULT_URL in browser.current_url
-                )
+                ).until(result_page_or_site_message)
+
+                if outcome == "message":
+                    print(
+                        f"[SITE MESSAGE] IMEI={imei}, "
+                        f"Message={site_message}"
+                    )
+
+                    if OTHER_COUNTRY_MESSAGE in site_message.lower():
+                        print(
+                            f"[RESULT] IMEI={imei}, "
+                            f"Status={OTHER_COUNTRY_STATUS}"
+                        )
+                        return OTHER_COUNTRY_STATUS
+
+                    # Any other message: retry as before.
+                    raise TimeoutException(
+                        f"Carlcare message: {site_message}"
+                    )
 
                 print(
                     f"[RESULT PAGE REACHED] IMEI={imei}, "
                     f"URL={driver.current_url}"
                 )
-            
+
             except TimeoutException:
                 print(
                     f"[RESULT PAGE NOT REACHED] IMEI={imei}, "
