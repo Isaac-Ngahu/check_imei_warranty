@@ -51,10 +51,24 @@ PAGE_LOAD_TIMEOUT = 30
 # line under the IMEI box (.exp_check_error).
 SITE_MESSAGE_SELECTOR = ".toastAl1, .exp_check_error div"
 
-# Carlcare's answer when the phone belongs to a different country from the
-# site being searched. It is final, so it is saved instead of retried.
-OTHER_COUNTRY_MESSAGE = "shipped from other countries"
-OTHER_COUNTRY_STATUS = "Shipped from another country"
+# Carlcare answers that are final for an IMEI: searching again gives the
+# same message, so the status is saved instead of retried. The key is a
+# lowercase piece of the message; the value is the status that is saved.
+FINAL_SITE_MESSAGES = {
+    # The phone belongs to a different country from the site being searched.
+    "shipped from other countries": "Shipped from another country",
+    # Carlcare will not show warranty for this IMEI on the site.
+    "contact the sales dealer": "Contact sales dealer",
+}
+
+
+def final_status_for_message(message):
+    """Return the status to save for a final Carlcare message, or None."""
+    text = message.lower()
+    for fragment, status in FINAL_SITE_MESSAGES.items():
+        if fragment in text:
+            return status
+    return None
 MIN_RESULT_WAIT = 2
 MAX_RETRIES = 3
 
@@ -186,15 +200,10 @@ def capture_browser_diagnostics(
             f"Reason={reason}, Path={prefix}"
         )
 
+        # The page itself is in the .html and .png files above; printing
+        # it here floods the logs.
         print("[CURRENT URL]", driver.current_url)
         print("[PAGE TITLE]", driver.title)
-
-        print(
-            "[PAGE TEXT]",
-            driver.find_element(
-                By.TAG_NAME, "body"
-            ).text[:3000]
-        )
 
     except Exception as exc:
         print(
@@ -2362,12 +2371,13 @@ def check_imei(driver, imei):
                         f"Message={site_message}"
                     )
 
-                    if OTHER_COUNTRY_MESSAGE in site_message.lower():
+                    final_status = final_status_for_message(site_message)
+                    if final_status:
                         print(
                             f"[RESULT] IMEI={imei}, "
-                            f"Status={OTHER_COUNTRY_STATUS}"
+                            f"Status={final_status}"
                         )
-                        return OTHER_COUNTRY_STATUS
+                        return final_status
 
                     # Any other message: retry as before.
                     raise TimeoutException(
@@ -2383,11 +2393,6 @@ def check_imei(driver, imei):
                 print(
                     f"[RESULT PAGE NOT REACHED] IMEI={imei}, "
                     f"URL={driver.current_url}"
-                )
-
-                print(
-                    "[PAGE TEXT]",
-                    driver.find_element(By.TAG_NAME, "body").text[:3000]
                 )
 
                 raise
@@ -2412,15 +2417,10 @@ def check_imei(driver, imei):
                 f"attempt={attempt}/{MAX_RETRIES}"
             )
 
-            # Save evidence from the failed attempt.
+            # The full page is saved to the diagnostics folder after the
+            # last retry; the URL is enough here.
             try:
                 print("[TIMEOUT URL]", driver.current_url)
-                print(
-                    "[TIMEOUT PAGE TEXT]",
-                    driver.find_element(
-                        By.TAG_NAME, "body"
-                    ).text[:3000]
-                )
             except WebDriverException:
                 pass
 
