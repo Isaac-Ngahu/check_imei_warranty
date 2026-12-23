@@ -61,7 +61,7 @@ app = Flask(__name__)
 
 
 MAX_RETRIES = 3
-MAX_WORKERS = 5
+MAX_WORKERS = 4
 
 # Only allow one submitted batch to run at a time.
 job_semaphore = threading.Semaphore(1)
@@ -1232,6 +1232,204 @@ def get_active_job():
         "job_id": row["id"] if row else None,
         "status": row["status"] if row else None,
     })
+
+
+# ---------------- HEALTH ----------------
+
+PROCESS_STARTED_AT = time.time()
+MEMORY_WARNING_PERCENT = 85
+
+
+def read_first_line(path):
+    """Return a file's first line, or None if it cannot be read."""
+    try:
+        with open(path, encoding="utf-8") as file:
+            return file.readline().strip()
+    except OSError:
+        return None
+
+
+def read_container_memory():
+    """Memory used and allowed by the container (cgroup v2 or v1), in bytes."""
+    candidates = (
+        ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
+        (
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ),
+    )
+
+    for usage_path, limit_path in candidates:
+        usage = read_first_line(usage_path)
+        if usage is None or not usage.isdigit():
+            continue
+
+        limit = read_first_line(limit_path)
+        # "max" (v2) or a huge number (v1) means no limit is set.
+        limit_bytes = (
+            int(limit)
+            if limit and limit.isdigit() and int(limit) < 2 ** 60
+            else None
+        )
+
+        return int(usage), limit_bytes
+
+    return None, None
+
+
+def read_meminfo():
+    """Total and available memory from /proc/meminfo, in bytes."""
+    values = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as file:
+            for line in file:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    values[key] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError):
+        pass
+
+    return values.get("MemTotal"), values.get("MemAvailable")
+
+
+def scan_processes():
+    """Count Chrome, chromedriver and zombie processes from /proc."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    summary = {
+        "total": 0,
+        "chrome": 0,
+        "chromedriver": 0,
+        "zombies": 0,
+        "chrome_rss_bytes": 0,
+    }
+
+    try:
+        pids = [name for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return summary
+
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as file:
+                stat = file.read()
+        except OSError:
+            continue  # The process exited while scanning.
+
+        # Format: pid (comm) state ...; comm may itself contain spaces.
+        name = stat[stat.find("(") + 1:stat.rfind(")")].lower()
+        state = stat[stat.rfind(")") + 2:stat.rfind(")") + 3]
+
+        summary["total"] += 1
+
+        if state == "Z":
+            summary["zombies"] += 1
+            continue
+
+        if "chromedriver" in name:
+            summary["chromedriver"] += 1
+        elif "chrom" in name:
+            summary["chrome"] += 1
+
+            try:
+                with open(f"/proc/{pid}/statm", encoding="utf-8") as file:
+                    rss_pages = int(file.read().split()[1])
+                summary["chrome_rss_bytes"] += rss_pages * page_size
+            except (OSError, ValueError, IndexError):
+                pass
+
+    return summary
+
+
+def to_mb(value):
+    return None if value is None else round(value / (1024 * 1024), 1)
+
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    """Report memory, browser processes and job state for diagnosis."""
+    warnings = []
+
+    # Database
+    active_job = None
+    database_ok = True
+    try:
+        conn = get_db()
+        try:
+            row = conn.execute("""
+                SELECT id, status, completed, total
+                FROM jobs
+                WHERE LOWER(status) IN ('queued', 'running', 'stopping')
+                ORDER BY created_at DESC
+                LIMIT 1
+            """).fetchone()
+        finally:
+            conn.close()
+        active_job = dict(row) if row else None
+    except sqlite3.Error as exc:
+        database_ok = False
+        warnings.append(f"Database error: {exc}")
+
+    # Memory
+    used, limit = read_container_memory()
+    total, available = read_meminfo()
+    used_percent = round(used / limit * 100, 1) if used and limit else None
+
+    if used_percent is not None and used_percent >= MEMORY_WARNING_PERCENT:
+        warnings.append(
+            f"Container memory is at {used_percent}% of its limit."
+        )
+
+    # Processes
+    processes = scan_processes()
+
+    with jobs_lock:
+        jobs_in_this_process = [
+            job_id for job_id, job in jobs.items()
+            if job.get("status") in ("queued", "running", "stopping")
+        ]
+
+    if processes["zombies"]:
+        warnings.append(
+            f"Zombie processes waiting to be cleaned up: "
+            f"{processes['zombies']}."
+        )
+
+    if not jobs_in_this_process and (
+        processes["chrome"] or processes["chromedriver"]
+    ):
+        warnings.append(
+            "Browser processes are running but no job is running in this "
+            "process: they may be left over from an earlier job."
+        )
+
+    return jsonify({
+        "status": "ok" if database_ok else "error",
+        "warnings": warnings,
+        "uptime_seconds": round(time.time() - PROCESS_STARTED_AT),
+        "pid": os.getpid(),
+        "memory": {
+            "container_used_mb": to_mb(used),
+            "container_limit_mb": to_mb(limit),
+            "container_used_percent": used_percent,
+            "system_total_mb": to_mb(total),
+            "system_available_mb": to_mb(available),
+        },
+        "processes": {
+            "total": processes["total"],
+            "chrome": processes["chrome"],
+            "chromedriver": processes["chromedriver"],
+            "zombies": processes["zombies"],
+            # Sum of resident memory; shared pages are counted more than once.
+            "chrome_rss_mb": to_mb(processes["chrome_rss_bytes"]),
+        },
+        "app": {
+            "max_browser_workers": MAX_WORKERS,
+            "threads": threading.active_count(),
+            "jobs_in_this_process": jobs_in_this_process,
+            "database_ok": database_ok,
+            "active_job": active_job,
+        },
+    }), 200 if database_ok else 503
 
 
 @app.route("/api/warranty-check", methods=["POST"])
