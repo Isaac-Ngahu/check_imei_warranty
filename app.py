@@ -24,12 +24,16 @@ from flask import Flask, jsonify, request, send_file,render_template
 import traceback
 # ---------------- CONFIGURATION ----------------
 
+# Which Carlcare country site to search: "ke_en" for Kenya, "sa_en" for
+# Saudi Arabia. Set the CARLCARE_SITE environment variable to switch.
+CARLCARE_SITE = os.environ.get("CARLCARE_SITE", "ke_en")
+
 SEARCH_URL = (
-    "https://www.carlcare.com/sa_en/warranty-check/"
+    f"https://www.carlcare.com/{CARLCARE_SITE}/warranty-check/"
 )
 
 RESULT_URL = (
-    "https://www.carlcare.com/sa_en/warranty-check/warranty/show/"
+    f"https://www.carlcare.com/{CARLCARE_SITE}/warranty-check/warranty/show/"
 )
 
 BASE_DIR = Path(__file__).resolve().parent
