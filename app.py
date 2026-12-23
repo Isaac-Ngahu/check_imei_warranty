@@ -42,6 +42,9 @@ RESULTS_CSV = BASE_DIR / "search_results.csv"
 KENYA_TZ = ZoneInfo("Africa/Nairobi")
 
 WAIT_TIMEOUT = 10
+# Longest a page may take to load before the attempt times out and is
+# retried (Selenium's default is 300 seconds).
+PAGE_LOAD_TIMEOUT = 30
 MIN_RESULT_WAIT = 2
 MAX_RETRIES = 3
 
@@ -2015,6 +2018,7 @@ def create_browser():
     )
 
     driver = webdriver.Chrome(options=options)
+    driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
 
     return driver
 
